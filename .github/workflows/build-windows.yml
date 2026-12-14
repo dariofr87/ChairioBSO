@@ -4,13 +4,14 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-
-permissions:
-  contents: read
+  release:
+    types: [published]
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write # only used to attach the exe to a release
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -20,6 +21,11 @@ jobs:
           name: overlay-windows
           path: |
             target/release/overlay.exe
-            overlays.txt
             README.md
           if-no-files-found: error
+      - name: Attach exe to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$env:TAG" target/release/overlay.exe --clobber

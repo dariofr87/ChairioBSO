@@ -1,3 +1,0 @@
-# One overlay per line (max 5): url x y width height
-# Positions/sizes are in logical pixels from the top-left of the main screen.
-https://example.com 20 20 400 300

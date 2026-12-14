@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 global-hotkey = "0.11.0"
 tao = "0.38.0"
+tray-icon = "0.28.0"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
 [profile.release]

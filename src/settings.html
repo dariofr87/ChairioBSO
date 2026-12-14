@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body{font:13px system-ui,sans-serif;background:#1e1e24;color:#ddd;margin:12px}
+h1{font-size:15px;margin:0 0 10px}
+.row{display:grid;grid-template-columns:1fr repeat(4,62px) 90px 90px 26px;gap:6px;align-items:center;margin-bottom:6px}
+.head{color:#999;font-size:11px}
+input{background:#2b2b33;color:#eee;border:1px solid #444;border-radius:4px;padding:4px;min-width:0;font:inherit}
+input[type=range]{padding:0}
+button{background:#3a3a46;color:#eee;border:1px solid #555;border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit}
+button:hover{background:#4a4a58}.x{padding:3px 0}
+button.on{background:#7a3a8a}
+#err{color:#f77;min-height:16px;margin-top:8px}
+.bar{display:flex;gap:8px;margin-top:10px}
+</style></head><body>
+<h1>Browser sources (max 5)</h1>
+<div class="row head"><span>URL</span><span>X</span><span>Y</span><span>Width</span><span>Height</span><span>Opacity</span><span>Zoom</span><span></span></div>
+<div id="rows"></div>
+<div class="bar"><button id="add">+ Add source</button><button id="edit">Move / resize with mouse</button></div>
+<div id="err"></div>
+<script>
+let rows = [];
+const $ = id => document.getElementById(id);
+function send() { $('err').textContent = ''; ipc.postMessage('set\n' + rows.map(r => r.join(' ')).join('\n')); }
+function input(r, i, type, attrs) {
+  const el = document.createElement('input');
+  el.type = type; Object.assign(el, attrs); el.value = r[i];
+  el.dataset.i = i;
+  // URL applies on Enter/blur (avoids reloading per keystroke); everything else applies live.
+  el.addEventListener(type === 'text' ? 'change' : 'input', () => {
+    r[i] = type === 'text' ? (el.value.trim().replace(/\s/g, '%20') || 'about:blank') : el.value;
+    send();
+  });
+  return el;
+}
+function render() {
+  const box = $('rows'); box.textContent = '';
+  rows.forEach((r, n) => {
+    const d = document.createElement('div'); d.className = 'row';
+    d.append(
+      input(r, 0, 'text', {placeholder: 'https://...'}),
+      input(r, 1, 'number', {}), input(r, 2, 'number', {}),
+      input(r, 3, 'number', {min: 1}), input(r, 4, 'number', {min: 1}),
+      input(r, 5, 'range', {min: 0.1, max: 1, step: 0.05, title: 'opacity'}),
+      input(r, 6, 'range', {min: 0.25, max: 3, step: 0.05, title: 'zoom'}));
+    const x = document.createElement('button'); x.className = 'x'; x.textContent = '✕'; x.title = 'remove';
+    x.onclick = () => { rows.splice(n, 1); render(); send(); };
+    d.append(x); box.append(d);
+  });
+  $('add').disabled = rows.length >= 5;
+}
+// Called from Rust. Same row count: update values in place, never touching the field being edited.
+function load(text) {
+  const next = text.split('\n').map(l => l.trim()).filter(l => l && l[0] !== '#').map(l => l.split(/\s+/));
+  if (next.length !== rows.length) { rows = next; return render(); }
+  rows.forEach((r, n) => r.splice(0, 7, ...next[n]));
+  document.querySelectorAll('#rows .row').forEach((d, n) => d.querySelectorAll('input').forEach(el => {
+    if (el !== document.activeElement) el.value = rows[n][el.dataset.i];
+  }));
+}
+function err(m) { $('err').textContent = m; }
+function setEdit(on) { $('edit').classList.toggle('on', on); $('edit').textContent = on ? 'Done moving (lock)' : 'Move / resize with mouse'; }
+$('add').onclick = () => { rows.push(['about:blank', 100, 100, 400, 300, 1, 1]); render(); send(); };
+$('edit').onclick = () => ipc.postMessage('edit');
+</script></body></html>

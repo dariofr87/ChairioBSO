@@ -1,21 +1,36 @@
-// Up to 5 transparent, always-on-top, click-through browser overlays.
+// Up to 5 transparent, always-on-top, click-through browser overlays, with a tray icon and settings window.
 // Config: one line per overlay: `url x y width height [opacity] [zoom]` (# = comment).
-// Hotkeys: Ctrl+Alt+H hide/show, Ctrl+Alt+E edit mode (borders, move/resize, saves on exit).
-// In edit mode, on the last clicked overlay: Ctrl+Alt+Up/Down opacity, Ctrl+Alt+=/- zoom.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use global_hotkey::{
   hotkey::{Code, HotKey, Modifiers},
   GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
+use std::path::PathBuf;
 use tao::{
-  dpi::{LogicalPosition, LogicalSize},
-  event::{Event, WindowEvent},
-  event_loop::{ControlFlow, EventLoopBuilder},
+  dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
+  event::{Event, StartCause, WindowEvent},
+  event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
   window::{Window, WindowBuilder},
 };
-use wry::{WebContext, WebView, WebViewBuilder};
+use tray_icon::{
+  menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+  MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+};
+use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 const MAX: usize = 5;
+const SETTINGS_HTML: &str = include_str!("settings.html");
 
+enum Ev {
+  Hotkey(u32),
+  Menu(MenuId),
+  TrayClick,
+  Ipc(String),
+  Loaded(usize),
+}
+
+#[derive(Clone, PartialEq)]
 struct Cfg {
   url: String,
   x: f64,
@@ -44,12 +59,16 @@ fn parse(text: &str) -> Result<Vec<Cfg>, String> {
     if !(5..=7).contains(&p.len()) {
       return Err(format!("line {ln}: expected `url x y width height [opacity] [zoom]`"));
     }
-    if !(p[0].starts_with("http://") || p[0].starts_with("https://") || p[0].starts_with("file://")) {
-      return Err(format!("line {ln}: url must start with http://, https:// or file://"));
+    if !(p[0].starts_with("http://")
+      || p[0].starts_with("https://")
+      || p[0].starts_with("file://")
+      || p[0] == "about:blank")
+    {
+      return Err(format!("source {}: URL must start with http://, https:// or file://", out.len() + 1));
     }
     let num = |j: usize, def: f64| -> Result<f64, String> {
       p.get(j).map_or(Ok(def), |v| {
-        v.parse().ok().filter(|f: &f64| f.is_finite()).ok_or(format!("line {ln}: bad number `{v}`"))
+        v.parse().ok().filter(|f: &f64| f.is_finite()).ok_or(format!("source {}: bad number `{v}`", out.len() + 1))
       })
     };
     let c = Cfg {
@@ -61,205 +80,393 @@ fn parse(text: &str) -> Result<Vec<Cfg>, String> {
       opacity: num(5, 1.0)?,
       zoom: num(6, 1.0)?,
     };
-    if c.w <= 0.0 || c.h <= 0.0 {
-      return Err(format!("line {ln}: width and height must be > 0"));
+    let n = out.len() + 1;
+    if c.w < 1.0 || c.h < 1.0 {
+      return Err(format!("source {n}: width and height must be at least 1"));
     }
     if !(0.1..=1.0).contains(&c.opacity) {
-      return Err(format!("line {ln}: opacity must be 0.1 to 1"));
+      return Err(format!("source {n}: opacity must be 0.1 to 1"));
     }
     if !(0.25..=5.0).contains(&c.zoom) {
-      return Err(format!("line {ln}: zoom must be 0.25 to 5"));
+      return Err(format!("source {n}: zoom must be 0.25 to 5"));
     }
     out.push(c);
   }
-  if out.is_empty() {
-    return Err("no overlays in config".into());
-  }
   if out.len() > MAX {
-    return Err(format!("max {MAX} overlays, got {}", out.len()));
+    return Err(format!("max {MAX} sources, got {}", out.len()));
   }
   Ok(out)
 }
 
-fn save(path: &str, overlays: &[Overlay]) -> std::io::Result<()> {
+fn cfg_text(overlays: &[Overlay]) -> String {
   let mut s = String::from("# url x y width height [opacity] [zoom]   (max 5)\n");
   for o in overlays {
     let c = &o.cfg;
     s += &format!("{} {:.0} {:.0} {:.0} {:.0} {:.2} {:.2}\n", c.url, c.x, c.y, c.w, c.h, c.opacity, c.zoom);
   }
-  std::fs::write(path, s)
+  s
 }
 
-fn opacity_js(o: f64) -> String {
-  format!("document.documentElement.style.opacity='{o}'")
+/// JS string literal (safe to embed in a script).
+fn js_str(s: &str) -> String {
+  let mut o = String::from("\"");
+  for ch in s.chars() {
+    match ch {
+      '"' => o += "\\\"",
+      '\\' => o += "\\\\",
+      '\n' => o += "\\n",
+      '\r' => o += "\\r",
+      '<' => o += "\\u003c",
+      '\u{2028}' => o += "\\u2028",
+      '\u{2029}' => o += "\\u2029",
+      c => o.push(c),
+    }
+  }
+  o + "\""
+}
+
+/// Opacity, plus a tint in move mode so transparent sources are easy to see.
+fn style_js(opacity: f64, edit: bool) -> String {
+  let bg = if edit { "rgba(160,60,200,.35)" } else { "" };
+  format!("(d=>{{if(d){{d.style.opacity='{opacity}';d.style.background='{bg}'}}}})(document.documentElement)")
+}
+
+fn app_dir() -> PathBuf {
+  let base = std::env::var_os("APPDATA")
+    .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+    .map(PathBuf::from)
+    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    .unwrap_or_else(|| PathBuf::from("."));
+  base.join("ChairioBSO")
+}
+
+fn builder(ctx: &mut WebContext) -> WebViewBuilder<'_> {
+  let b = WebViewBuilder::new_with_web_context(ctx).with_autoplay(true).with_devtools(false);
+  #[cfg(windows)]
+  let b = {
+    use wry::WebViewBuilderExtWindows;
+    // wry defaults + autoplay, plus one renderer process for all pages (big RAM saver).
+    b.with_additional_browser_args(
+      "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+       --autoplay-policy=no-user-gesture-required --renderer-process-limit=1",
+    )
+  };
+  b
+}
+
+fn build(b: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+  #[cfg(not(target_os = "linux"))]
+  return b.build(window);
+  #[cfg(target_os = "linux")]
+  {
+    use tao::platform::unix::WindowExtUnix;
+    use wry::WebViewBuilderExtUnix;
+    b.build_gtk(window.default_vbox().expect("vbox"))
+  }
+}
+
+fn make_overlay(
+  target: &EventLoopWindowTarget<Ev>,
+  ctx: &mut WebContext,
+  proxy: &EventLoopProxy<Ev>,
+  i: usize,
+  cfg: Cfg,
+  visible: bool,
+) -> Result<Overlay, String> {
+  let wb = WindowBuilder::new()
+    .with_title(format!("source {}", i + 1))
+    .with_decorations(false)
+    .with_transparent(true)
+    .with_always_on_top(true)
+    .with_resizable(false)
+    .with_visible(visible)
+    .with_position(LogicalPosition::new(cfg.x, cfg.y))
+    .with_inner_size(LogicalSize::new(cfg.w, cfg.h));
+  #[cfg(any(windows, target_os = "linux"))]
+  let wb = {
+    #[cfg(windows)]
+    use tao::platform::windows::WindowBuilderExtWindows;
+    #[cfg(target_os = "linux")]
+    use tao::platform::unix::WindowBuilderExtUnix;
+    wb.with_skip_taskbar(true)
+  };
+  let window = wb.build(target).map_err(|e| format!("window: {e}"))?;
+  let _ = window.set_ignore_cursor_events(true); // click-through
+  let p = proxy.clone();
+  let b = builder(ctx)
+    .with_url(&cfg.url)
+    .with_transparent(true)
+    .with_on_page_load_handler(move |ev, _| {
+      if matches!(ev, PageLoadEvent::Finished) {
+        let _ = p.send_event(Ev::Loaded(i));
+      }
+    });
+  let webview = build(b, &window).map_err(|e| format!("source {}: {e}", i + 1))?;
+  let _ = webview.zoom(cfg.zoom);
+  Ok(Overlay { cfg, window, webview })
+}
+
+/// Put the frameless content area exactly at cfg x/y/w/h.
+fn place(o: &Overlay, edit: bool) {
+  let w = &o.window;
+  let sf = w.scale_factor();
+  w.set_inner_size(LogicalSize::new(o.cfg.w, o.cfg.h));
+  let p: PhysicalPosition<f64> = LogicalPosition::new(o.cfg.x, o.cfg.y).to_physical(sf);
+  let (dx, dy) = match (edit, w.inner_position(), w.outer_position()) {
+    (true, Ok(i), Ok(o)) => ((i.x - o.x) as f64, (i.y - o.y) as f64),
+    _ => (0.0, 0.0),
+  };
+  w.set_outer_position(PhysicalPosition::new(p.x - dx, p.y - dy));
+}
+
+fn tray_icon_image() -> tray_icon::Icon {
+  const S: u32 = 32;
+  let mut rgba = Vec::with_capacity((S * S * 4) as usize);
+  for y in 0..S {
+    for x in 0..S {
+      let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+      let d = (dx * dx + dy * dy).sqrt();
+      let a = if d < 14.0 { 255 } else { 0 };
+      let ring = d > 9.0;
+      rgba.extend_from_slice(&if ring { [160, 60, 200, a] } else { [240, 240, 255, a] });
+    }
+  }
+  tray_icon::Icon::from_rgba(rgba, S, S).expect("icon")
 }
 
 fn main() {
-  let path = std::env::args().nth(1).unwrap_or_else(|| "overlays.txt".into());
-  let cfgs = std::fs::read_to_string(&path)
-    .map_err(|e| format!("{path}: {e}"))
-    .and_then(|t| parse(&t))
-    .unwrap_or_else(|e| {
-      eprintln!("error: {e}");
-      std::process::exit(1);
-    });
+  let dir = app_dir();
+  let _ = std::fs::create_dir_all(&dir);
+  let path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("overlays.txt"));
+  let (cfgs, start_err) = match std::fs::read_to_string(&path) {
+    Ok(t) => match parse(&t) {
+      Ok(c) => (c, None),
+      Err(e) => (Vec::new(), Some(format!("{}: {e}", path.display()))),
+    },
+    Err(_) => (Vec::new(), None), // first run
+  };
 
-  let event_loop = EventLoopBuilder::<u32>::with_user_event().build();
-
-  // Global hotkeys wake the event loop via a user event: no polling, ~0% CPU idle.
-  let mods = Some(Modifiers::CONTROL | Modifiers::ALT);
-  let k_hide = HotKey::new(mods, Code::KeyH);
-  let k_edit = HotKey::new(mods, Code::KeyE);
-  let k_op_up = HotKey::new(mods, Code::ArrowUp);
-  let k_op_dn = HotKey::new(mods, Code::ArrowDown);
-  let k_zm_up = HotKey::new(mods, Code::Equal);
-  let k_zm_dn = HotKey::new(mods, Code::Minus);
-  let edit_keys = [k_op_up, k_op_dn, k_zm_up, k_zm_dn];
-  let hk = GlobalHotKeyManager::new().unwrap_or_else(|e| {
-    eprintln!("error: hotkeys: {e}");
-    std::process::exit(1);
-  });
-  if let Err(e) = hk.register_all(&[k_hide, k_edit]) {
-    eprintln!("error: cannot register Ctrl+Alt+H / Ctrl+Alt+E (in use by another app?): {e}");
-    std::process::exit(1);
-  }
+  let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
   let proxy = event_loop.create_proxy();
+
+  // All OS events (hotkey, tray, menu) wake the loop via user events: no polling, ~0% CPU idle.
+  let p = proxy.clone();
   GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
     if e.state == HotKeyState::Pressed {
-      let _ = proxy.send_event(e.id);
+      let _ = p.send_event(Ev::Hotkey(e.id));
+    }
+  }));
+  let p = proxy.clone();
+  MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+    let _ = p.send_event(Ev::Menu(e.id));
+  })));
+  let p = proxy.clone();
+  TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+      let _ = p.send_event(Ev::TrayClick);
     }
   }));
 
-  // One shared context = one shared browser process for all overlays.
-  let mut ctx = WebContext::default();
-  let mut overlays = Vec::new();
+  let k_hide = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyH);
+  let hk = GlobalHotKeyManager::new().ok();
+  let hotkey_ok = hk.as_ref().is_some_and(|m| m.register(k_hide).is_ok());
 
-  for (i, cfg) in cfgs.into_iter().enumerate() {
-    let wb = WindowBuilder::new()
-      .with_title(format!("overlay {}", i + 1))
-      .with_decorations(false)
-      .with_transparent(true)
-      .with_always_on_top(true)
-      .with_resizable(false)
-      .with_position(LogicalPosition::new(cfg.x, cfg.y))
-      .with_inner_size(LogicalSize::new(cfg.w, cfg.h));
-    #[cfg(any(windows, target_os = "linux"))]
-    let wb = {
-      #[cfg(windows)]
-      use tao::platform::windows::WindowBuilderExtWindows;
-      #[cfg(target_os = "linux")]
-      use tao::platform::unix::WindowBuilderExtUnix;
-      wb.with_skip_taskbar(true)
-    };
-    let window = wb.build(&event_loop).expect("window");
-    let _ = window.set_ignore_cursor_events(true); // click-through
+  let m_settings = MenuItem::new("Settings", true, None);
+  let m_hide = MenuItem::new(if hotkey_ok { "Hide overlays\tCtrl+Alt+H" } else { "Hide overlays" }, true, None);
+  let m_edit = CheckMenuItem::new("Move / resize overlays", true, false, None);
+  let m_quit = MenuItem::new("Quit", true, None);
+  let menu = Menu::new();
+  let _ = menu.append_items(&[&m_settings, &m_hide, &m_edit, &PredefinedMenuItem::separator(), &m_quit]);
+  let mut menu = Some(menu);
+  let mut tray = None;
 
-    let b = WebViewBuilder::new_with_web_context(&mut ctx)
-      .with_url(&cfg.url)
-      .with_transparent(true)
-      .with_autoplay(true)
-      .with_devtools(false)
-      .with_initialization_script(format!(
-        "addEventListener('DOMContentLoaded',()=>{{{}}})",
-        opacity_js(cfg.opacity)
-      ));
-    #[cfg(windows)]
-    let b = {
-      use wry::WebViewBuilderExtWindows;
-      // wry defaults + autoplay, plus one renderer process for all pages (big RAM saver).
-      b.with_additional_browser_args(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-         --autoplay-policy=no-user-gesture-required --renderer-process-limit=1",
-      )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let wv = b.build(&window);
-    #[cfg(target_os = "linux")]
-    let wv = {
-      use tao::platform::unix::WindowExtUnix;
-      use wry::WebViewBuilderExtUnix;
-      b.build_gtk(window.default_vbox().expect("vbox"))
-    };
-    let webview = wv.unwrap_or_else(|e| {
-      eprintln!("error: webview for {}: {e}", cfg.url);
-      std::process::exit(1);
-    });
-    let _ = webview.zoom(cfg.zoom);
-    overlays.push(Overlay { cfg, window, webview });
-  }
-
-  println!(
-    "{} overlay(s) running.\n  Ctrl+Alt+H  hide/show\n  Ctrl+Alt+E  edit mode (drag/resize, saves on exit)\n  \
-     edit mode: Ctrl+Alt+Up/Down opacity, Ctrl+Alt+=/- zoom (last clicked overlay)\n\
-     Close this window or press Ctrl+C to quit.",
-    overlays.len()
-  );
-
+  // One shared context (data folder in app dir, never next to the exe) = one shared browser process.
+  let mut ctx = WebContext::new(Some(dir.join("webview")));
+  let mut overlays: Vec<Overlay> = Vec::new();
+  let mut settings: Option<(Window, WebView)> = None;
+  let mut pending = cfgs;
+  let mut errors: Vec<String> = start_err.into_iter().collect();
   let mut visible = true;
   let mut edit = false;
-  let mut sel = 0usize;
 
-  event_loop.run(move |event, _, flow| {
+  event_loop.run(move |event, target, flow| {
     *flow = ControlFlow::Wait;
+    let ui = |s: &Option<(Window, WebView)>, js: &str| {
+      if let Some((_, wv)) = s {
+        let _ = wv.evaluate_script(js);
+      }
+    };
+    let mut open_settings = false;
+    let mut apply: Option<Vec<Cfg>> = None;
+    let mut toggle_edit = false;
+    let mut vis_changed = false;
+
     match event {
-      Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. } => {
-        if let Some(i) = overlays.iter().position(|o| o.window.id() == window_id) {
-          sel = i;
+      Event::NewEvents(StartCause::Init) => {
+        tray = TrayIconBuilder::new()
+          .with_menu(Box::new(menu.take().unwrap()))
+          .with_menu_on_left_click(false)
+          .with_tooltip("ChairioBSO overlays")
+          .with_icon(tray_icon_image())
+          .build()
+          .map_err(|e| errors.push(format!("tray icon: {e}")))
+          .ok();
+        // No sources yet, bad config or no tray: open settings so the user always sees something.
+        open_settings = pending.is_empty() || !errors.is_empty() || tray.is_none();
+        apply = Some(std::mem::take(&mut pending));
+      }
+      Event::UserEvent(Ev::TrayClick) => open_settings = true,
+      Event::UserEvent(Ev::Menu(id)) if id == *m_settings.id() => open_settings = true,
+      Event::UserEvent(Ev::Menu(id)) if id == *m_edit.id() => toggle_edit = true,
+      Event::UserEvent(Ev::Menu(id)) if id == *m_quit.id() => {
+        let _ = std::fs::write(&path, cfg_text(&overlays));
+        *flow = ControlFlow::Exit;
+      }
+      Event::UserEvent(Ev::Menu(id)) if id == *m_hide.id() => vis_changed = true,
+      Event::UserEvent(Ev::Hotkey(id)) if id == k_hide.id() => vis_changed = true,
+      Event::UserEvent(Ev::Ipc(msg)) => {
+        if msg == "edit" {
+          toggle_edit = true;
+        } else if let Some(text) = msg.strip_prefix("set\n") {
+          match parse(text) {
+            Ok(c) => apply = Some(c),
+            Err(e) => ui(&settings, &format!("err({})", js_str(&e))),
+          }
         }
       }
-      Event::UserEvent(id) if id == k_hide.id() => {
-        visible = !visible;
-        for o in &overlays {
-          o.window.set_visible(visible);
+      Event::UserEvent(Ev::Loaded(i)) => {
+        if let Some(o) = overlays.get(i) {
+          let _ = o.webview.evaluate_script(&style_js(o.cfg.opacity, edit));
         }
       }
-      Event::UserEvent(id) if id == k_edit.id() => {
-        edit = !edit;
-        let r = if edit { hk.register_all(&edit_keys) } else { hk.unregister_all(&edit_keys) };
-        if let Err(e) = r {
-          eprintln!("warning: opacity/zoom hotkeys: {e}");
-        }
-        for o in &mut overlays {
-          let w = &o.window;
-          if !edit {
-            // Read where the user dragged/resized it, then drop the frame and pin the content there.
-            let sf = w.scale_factor();
-            if let Ok(p) = w.inner_position() {
+      Event::WindowEvent { window_id, event, .. } => {
+        if settings.as_ref().is_some_and(|(w, _)| w.id() == window_id) {
+          if event == WindowEvent::CloseRequested {
+            settings = None; // frees the settings page entirely
+            if tray.is_none() {
+              *flow = ControlFlow::Exit; // no tray = settings window is the only way out
+            }
+          }
+        } else if edit && matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+          // User is dragging/resizing: track it live and mirror it into the settings window.
+          if let Some(o) = overlays.iter_mut().find(|o| o.window.id() == window_id) {
+            let sf = o.window.scale_factor();
+            if let Ok(p) = o.window.inner_position() {
               let p = p.to_logical::<f64>(sf);
               (o.cfg.x, o.cfg.y) = (p.x, p.y);
             }
-            let s = w.inner_size().to_logical::<f64>(sf);
+            let s = o.window.inner_size().to_logical::<f64>(sf);
             (o.cfg.w, o.cfg.h) = (s.width, s.height);
+            ui(&settings, &format!("load({})", js_str(&cfg_text(&overlays))));
           }
-          w.set_decorations(edit);
-          w.set_resizable(edit);
-          let _ = w.set_ignore_cursor_events(!edit);
-          if !edit {
-            w.set_outer_position(LogicalPosition::new(o.cfg.x, o.cfg.y));
-            w.set_inner_size(LogicalSize::new(o.cfg.w, o.cfg.h));
-          }
-          w.set_visible(edit || visible);
-        }
-        if !edit {
-          match save(&path, &overlays) {
-            Ok(()) => println!("saved {path}"),
-            Err(e) => eprintln!("error: saving {path}: {e}"),
-          }
-        }
-      }
-      Event::UserEvent(id) if edit => {
-        let o = &mut overlays[sel];
-        if id == k_op_up.id() || id == k_op_dn.id() {
-          let d = if id == k_op_up.id() { 0.1 } else { -0.1 };
-          o.cfg.opacity = (o.cfg.opacity + d).clamp(0.1, 1.0);
-          let _ = o.webview.evaluate_script(&opacity_js(o.cfg.opacity));
-        } else if id == k_zm_up.id() || id == k_zm_dn.id() {
-          let d = if id == k_zm_up.id() { 0.1 } else { -0.1 };
-          o.cfg.zoom = (o.cfg.zoom + d).clamp(0.25, 5.0);
-          let _ = o.webview.zoom(o.cfg.zoom);
         }
       }
       _ => {}
+    }
+
+    if vis_changed {
+      visible = !visible;
+      for o in &overlays {
+        o.window.set_visible(visible || edit);
+      }
+      m_hide.set_text(match (visible, hotkey_ok) {
+        (true, true) => "Hide overlays\tCtrl+Alt+H",
+        (true, false) => "Hide overlays",
+        (false, true) => "Show overlays\tCtrl+Alt+H",
+        (false, false) => "Show overlays",
+      });
+    }
+
+    if let Some(new) = apply {
+      let n = new.len();
+      for (i, c) in new.into_iter().enumerate() {
+        if let Some(o) = overlays.get_mut(i) {
+          let old = std::mem::replace(&mut o.cfg, c);
+          let c = &o.cfg;
+          if old.url != c.url {
+            let _ = o.webview.load_url(&c.url);
+          }
+          if (old.x, old.y, old.w, old.h) != (c.x, c.y, c.w, c.h) {
+            place(o, edit);
+          }
+          if old.opacity != c.opacity {
+            let _ = o.webview.evaluate_script(&style_js(c.opacity, edit));
+          }
+          if old.zoom != c.zoom {
+            let _ = o.webview.zoom(c.zoom);
+          }
+        } else {
+          match make_overlay(target, &mut ctx, &proxy, i, c, visible || edit) {
+            Ok(o) => {
+              if edit {
+                o.window.set_decorations(true);
+                o.window.set_resizable(true);
+                let _ = o.window.set_ignore_cursor_events(false);
+                place(&o, true);
+              }
+              overlays.push(o)
+            }
+            Err(e) => errors.push(e),
+          }
+        }
+      }
+      overlays.truncate(n);
+      if let Err(e) = std::fs::write(&path, cfg_text(&overlays)) {
+        errors.push(format!("saving {}: {e}", path.display()));
+      }
+    }
+
+    if toggle_edit {
+      edit = !edit;
+      m_edit.set_checked(edit);
+      for o in &overlays {
+        let w = &o.window;
+        w.set_decorations(edit);
+        w.set_resizable(edit);
+        let _ = w.set_ignore_cursor_events(!edit);
+        w.set_visible(visible || edit);
+        place(o, edit); // keep the content area where it was, frame or no frame
+        let _ = o.webview.evaluate_script(&style_js(o.cfg.opacity, edit));
+      }
+      if !edit {
+        let _ = std::fs::write(&path, cfg_text(&overlays));
+      }
+      ui(&settings, &format!("setEdit({edit})"));
+    }
+
+    if open_settings {
+      if let Some((w, _)) = &settings {
+        w.set_minimized(false);
+        w.set_focus();
+      } else {
+        let built = WindowBuilder::new()
+          .with_title("ChairioBSO settings")
+          .with_inner_size(LogicalSize::new(720.0, 380.0))
+          .build(target)
+          .map_err(|e| e.to_string())
+          .and_then(|w| {
+            let p = proxy.clone();
+            let b = builder(&mut ctx)
+              .with_html(SETTINGS_HTML)
+              .with_initialization_script(format!(
+                "addEventListener('DOMContentLoaded',()=>{{load({});setEdit({edit})}})",
+                js_str(&cfg_text(&overlays))
+              ))
+              .with_ipc_handler(move |req| {
+                let _ = p.send_event(Ev::Ipc(req.into_body()));
+              });
+            build(b, &w).map(|wv| (w, wv)).map_err(|e| e.to_string())
+          });
+        match built {
+          Ok(s) => settings = Some(s),
+          Err(e) => errors.push(format!("settings window: {e}")),
+        }
+      }
+    }
+
+    if settings.is_some() && !errors.is_empty() {
+      ui(&settings, &format!("err({})", js_str(&errors.join(" | "))));
+      errors.clear();
     }
   });
 }
