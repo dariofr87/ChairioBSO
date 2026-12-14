@@ -1,0 +1,16 @@
+[package]
+name = "overlay"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+global-hotkey = "0.11.0"
+tao = "0.38.0"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
