@@ -14,6 +14,7 @@ Download `overlay.exe` from the latest **Release** and run it. No install.
 
 In Settings, add a source, paste its URL and press Enter. X, Y, width, height, opacity and zoom apply live.
 "Move / resize with mouse" gives every source a frame so you can drag it; click it again to lock.
+"Start with Windows" launches it at login with overlays hidden; press the hotkey to show them.
 
 Settings are saved to `%APPDATA%\ChairioBSO\overlays.txt`.
 

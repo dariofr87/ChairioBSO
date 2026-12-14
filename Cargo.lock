@@ -1549,6 +1549,7 @@ dependencies = [
  "global-hotkey",
  "tao",
  "tray-icon",
+ "windows-sys 0.59.0",
  "wry",
 ]
 

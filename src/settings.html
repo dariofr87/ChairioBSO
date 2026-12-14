@@ -18,6 +18,7 @@ button.on{background:#7a3a8a}
 <div id="rows"></div>
 <div class="bar"><button id="add">+ Add source</button><button id="edit">Move / resize with mouse</button></div>
 <div class="bar">Hide/show hotkey: <input id="hk" readonly title="click, then press the new key combination"></div>
+<label class="bar" id="asRow" hidden><input type="checkbox" id="as"> Start with Windows (overlays start hidden)</label>
 <div id="err"></div>
 <script>
 let rows = [];
@@ -74,6 +75,8 @@ $('hk').onkeydown = e => {
   if (!mods.length && !/^F\d+$/.test(key)) return err('Use Ctrl, Alt or Shift with the key (or a lone F1-F24).');
   err(''); ipc.postMessage('hotkey\n' + [...mods, key].join('+')); $('hk').blur();
 };
+function setAutostart(on) { $('asRow').hidden = on === null; $('as').checked = !!on; }
+$('as').onchange = () => ipc.postMessage('autostart\n' + ($('as').checked ? 1 : 0));
 $('add').onclick = () => { rows.push(['about:blank', 100, 100, 400, 300, 1, 1]); render(); send(); };
 $('edit').onclick = () => ipc.postMessage('edit');
 </script></body></html>

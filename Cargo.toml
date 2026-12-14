@@ -9,6 +9,9 @@ tao = "0.38.0"
 tray-icon = "0.28.0"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

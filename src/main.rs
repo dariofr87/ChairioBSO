@@ -146,6 +146,62 @@ fn app_dir() -> PathBuf {
   base.join("ChairioBSO")
 }
 
+/// "Start with Windows": a per-user Run registry entry. None = not supported on this OS.
+#[cfg(windows)]
+mod autostart {
+  use windows_sys::Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*};
+  const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+  const NAME: &str = "ChairioBSO";
+  fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+  }
+  pub fn get() -> Option<bool> {
+    let r = unsafe {
+      RegGetValueW(
+        HKEY_CURRENT_USER,
+        w(KEY).as_ptr(),
+        w(NAME).as_ptr(),
+        RRF_RT_REG_SZ,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+      )
+    };
+    Some(r == 0)
+  }
+  pub fn set(on: bool) -> Result<(), String> {
+    let r = if on {
+      let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+      let cmd = w(&format!("\"{}\" --autostart", exe.display()));
+      unsafe {
+        RegSetKeyValueW(
+          HKEY_CURRENT_USER,
+          w(KEY).as_ptr(),
+          w(NAME).as_ptr(),
+          REG_SZ,
+          cmd.as_ptr().cast(),
+          (cmd.len() * 2) as u32,
+        )
+      }
+    } else {
+      match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, w(KEY).as_ptr(), w(NAME).as_ptr()) } {
+        ERROR_FILE_NOT_FOUND => 0,
+        r => r,
+      }
+    };
+    if r == 0 { Ok(()) } else { Err(format!("start with Windows: registry error {r}")) }
+  }
+}
+#[cfg(not(windows))]
+mod autostart {
+  pub fn get() -> Option<bool> {
+    None
+  }
+  pub fn set(_: bool) -> Result<(), String> {
+    Err("start with Windows is only available on Windows".into())
+  }
+}
+
 fn builder(ctx: &mut WebContext) -> WebViewBuilder<'_> {
   let b = WebViewBuilder::new_with_web_context(ctx).with_autoplay(true).with_devtools(false);
   #[cfg(windows)]
@@ -203,7 +259,9 @@ fn make_overlay(
     wb.with_undecorated_shadow(false)
   };
   let window = wb.build(target).map_err(|e| format!("window: {e}"))?;
-  let _ = window.set_ignore_cursor_events(true); // click-through
+  if visible {
+    let _ = window.set_ignore_cursor_events(true); // click-through (Linux: only once shown)
+  }
   let p = proxy.clone();
   let b = builder(ctx)
     .with_url(&cfg.url)
@@ -249,7 +307,16 @@ fn tray_icon_image() -> tray_icon::Icon {
 fn main() {
   let dir = app_dir();
   let _ = std::fs::create_dir_all(&dir);
-  let path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("overlays.txt"));
+  // Launched at login: start with overlays hidden (show them with the hotkey or tray menu).
+  let launched_at_login = std::env::args().any(|a| a == "--autostart");
+  if launched_at_login && autostart::get() == Some(true) {
+    let _ = autostart::set(true); // refresh the stored exe path in case the exe was moved
+  }
+  let path = std::env::args()
+    .skip(1)
+    .find(|a| !a.starts_with("--"))
+    .map(PathBuf::from)
+    .unwrap_or_else(|| dir.join("overlays.txt"));
   let text = std::fs::read_to_string(&path).unwrap_or_default(); // missing = first run
   let (cfgs, start_err) = match parse(&text) {
     Ok(c) => (c, None),
@@ -293,7 +360,8 @@ fn main() {
   };
 
   let m_settings = MenuItem::new("Settings", true, None);
-  let m_hide = MenuItem::new(hide_label(true, k_hide.map(|_| hk_str.as_str())), true, None);
+  let mut visible = !launched_at_login;
+  let m_hide = MenuItem::new(hide_label(visible, k_hide.map(|_| hk_str.as_str())), true, None);
   let m_edit = CheckMenuItem::new("Move / resize overlays", true, false, None);
   let m_quit = MenuItem::new("Quit", true, None);
   let menu = Menu::new();
@@ -307,7 +375,6 @@ fn main() {
   let mut settings: Option<(Window, WebView)> = None;
   let mut pending = cfgs;
   let mut errors = start_errs;
-  let mut visible = true;
   let mut edit = false;
 
   event_loop.run(move |event, target, flow| {
@@ -333,7 +400,7 @@ fn main() {
           .map_err(|e| errors.push(format!("tray icon: {e}")))
           .ok();
         // No sources yet, bad config or no tray: open settings so the user always sees something.
-        open_settings = pending.is_empty() || !errors.is_empty() || tray.is_none();
+        open_settings = (pending.is_empty() && !launched_at_login) || !errors.is_empty() || tray.is_none();
         apply = Some(std::mem::take(&mut pending));
       }
       Event::UserEvent(Ev::TrayClick) => open_settings = true,
@@ -348,6 +415,11 @@ fn main() {
       Event::UserEvent(Ev::Ipc(msg)) => {
         if msg == "edit" {
           toggle_edit = true;
+        } else if let Some(on) = msg.strip_prefix("autostart\n") {
+          if let Err(e) = autostart::set(on == "1") {
+            errors.push(e);
+          }
+          ui(&settings, &format!("setAutostart({})", autostart::get().map_or("null".into(), |b| b.to_string())));
         } else if let Some(new_str) = msg.strip_prefix("hotkey\n") {
           let new_str = new_str.trim().to_string();
           let res = match (new_str.parse::<HotKey>(), &hk) {
@@ -423,6 +495,9 @@ fn main() {
       visible = !visible;
       for o in &overlays {
         o.window.set_visible(visible || edit);
+        if visible || edit {
+          let _ = o.window.set_ignore_cursor_events(!edit);
+        }
       }
       m_hide.set_text(hide_label(visible, k_hide.map(|_| hk_str.as_str())));
     }
@@ -473,8 +548,10 @@ fn main() {
         let w = &o.window;
         w.set_decorations(edit);
         w.set_resizable(edit);
-        let _ = w.set_ignore_cursor_events(!edit);
         w.set_visible(visible || edit);
+        if visible || edit {
+          let _ = w.set_ignore_cursor_events(!edit);
+        }
         place(o, edit); // keep the content area where it was, frame or no frame
         let _ = o.webview.evaluate_script(&style_js(o.cfg.opacity, edit));
       }
@@ -499,9 +576,10 @@ fn main() {
             let b = builder(&mut ctx)
               .with_html(SETTINGS_HTML)
               .with_initialization_script(format!(
-                "addEventListener('DOMContentLoaded',()=>{{load({});setEdit({edit});setHotkey({})}})",
+                "addEventListener('DOMContentLoaded',()=>{{load({});setEdit({edit});setHotkey({});setAutostart({})}})",
                 js_str(&cfg_text(&overlays, &hk_str)),
-                js_str(k_hide.map_or("", |_| hk_str.as_str()))
+                js_str(k_hide.map_or("", |_| hk_str.as_str())),
+                autostart::get().map_or("null".into(), |b| b.to_string())
               ))
               .with_ipc_handler(move |req| {
                 let _ = p.send_event(Ev::Ipc(req.into_body()));
