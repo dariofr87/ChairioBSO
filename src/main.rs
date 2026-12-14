@@ -3,7 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use global_hotkey::{
-  hotkey::{Code, HotKey, Modifiers},
+  hotkey::HotKey,
   GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use std::path::PathBuf;
@@ -51,7 +51,7 @@ fn parse(text: &str) -> Result<Vec<Cfg>, String> {
   let mut out = Vec::new();
   for (i, line) in text.lines().enumerate() {
     let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+    if line.is_empty() || line.starts_with('#') || line.starts_with("hotkey ") {
       continue;
     }
     let ln = i + 1;
@@ -98,8 +98,14 @@ fn parse(text: &str) -> Result<Vec<Cfg>, String> {
   Ok(out)
 }
 
-fn cfg_text(overlays: &[Overlay]) -> String {
-  let mut s = String::from("# url x y width height [opacity] [zoom]   (max 5)\n");
+const DEFAULT_HOTKEY: &str = "Ctrl+Alt+H";
+
+fn hotkey_line(text: &str) -> Option<String> {
+  text.lines().find_map(|l| l.trim().strip_prefix("hotkey ").map(|h| h.trim().to_string()))
+}
+
+fn cfg_text(overlays: &[Overlay], hotkey: &str) -> String {
+  let mut s = format!("# url x y width height [opacity] [zoom]   (max 5)\nhotkey {hotkey}\n");
   for o in overlays {
     let c = &o.cfg;
     s += &format!("{} {:.0} {:.0} {:.0} {:.0} {:.2} {:.2}\n", c.url, c.x, c.y, c.w, c.h, c.opacity, c.zoom);
@@ -190,6 +196,12 @@ fn make_overlay(
     use tao::platform::unix::WindowBuilderExtUnix;
     wb.with_skip_taskbar(true)
   };
+  // The default shadow frame shows as a thin white border around transparent windows.
+  #[cfg(windows)]
+  let wb = {
+    use tao::platform::windows::WindowBuilderExtWindows;
+    wb.with_undecorated_shadow(false)
+  };
   let window = wb.build(target).map_err(|e| format!("window: {e}"))?;
   let _ = window.set_ignore_cursor_events(true); // click-through
   let p = proxy.clone();
@@ -238,13 +250,12 @@ fn main() {
   let dir = app_dir();
   let _ = std::fs::create_dir_all(&dir);
   let path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| dir.join("overlays.txt"));
-  let (cfgs, start_err) = match std::fs::read_to_string(&path) {
-    Ok(t) => match parse(&t) {
-      Ok(c) => (c, None),
-      Err(e) => (Vec::new(), Some(format!("{}: {e}", path.display()))),
-    },
-    Err(_) => (Vec::new(), None), // first run
+  let text = std::fs::read_to_string(&path).unwrap_or_default(); // missing = first run
+  let (cfgs, start_err) = match parse(&text) {
+    Ok(c) => (c, None),
+    Err(e) => (Vec::new(), Some(format!("{}: {e}", path.display()))),
   };
+  let mut hk_str = hotkey_line(&text).unwrap_or_else(|| DEFAULT_HOTKEY.into());
 
   let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
   let proxy = event_loop.create_proxy();
@@ -267,12 +278,22 @@ fn main() {
     }
   }));
 
-  let k_hide = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyH);
   let hk = GlobalHotKeyManager::new().ok();
-  let hotkey_ok = hk.as_ref().is_some_and(|m| m.register(k_hide).is_ok());
+  let mut start_errs: Vec<String> = start_err.into_iter().collect();
+  let mut k_hide = match hk_str.parse::<HotKey>() {
+    Ok(k) if hk.as_ref().is_some_and(|m| m.register(k).is_ok()) => Some(k),
+    _ => {
+      start_errs.push(format!("hotkey {hk_str} could not be registered (in use?). Pick another in Settings."));
+      None
+    }
+  };
+  let hide_label = |visible: bool, k: Option<&str>| {
+    let t = if visible { "Hide overlays" } else { "Show overlays" };
+    k.map_or(t.to_string(), |k| format!("{t}\t{k}"))
+  };
 
   let m_settings = MenuItem::new("Settings", true, None);
-  let m_hide = MenuItem::new(if hotkey_ok { "Hide overlays\tCtrl+Alt+H" } else { "Hide overlays" }, true, None);
+  let m_hide = MenuItem::new(hide_label(true, k_hide.map(|_| hk_str.as_str())), true, None);
   let m_edit = CheckMenuItem::new("Move / resize overlays", true, false, None);
   let m_quit = MenuItem::new("Quit", true, None);
   let menu = Menu::new();
@@ -285,7 +306,7 @@ fn main() {
   let mut overlays: Vec<Overlay> = Vec::new();
   let mut settings: Option<(Window, WebView)> = None;
   let mut pending = cfgs;
-  let mut errors: Vec<String> = start_err.into_iter().collect();
+  let mut errors = start_errs;
   let mut visible = true;
   let mut edit = false;
 
@@ -319,14 +340,48 @@ fn main() {
       Event::UserEvent(Ev::Menu(id)) if id == *m_settings.id() => open_settings = true,
       Event::UserEvent(Ev::Menu(id)) if id == *m_edit.id() => toggle_edit = true,
       Event::UserEvent(Ev::Menu(id)) if id == *m_quit.id() => {
-        let _ = std::fs::write(&path, cfg_text(&overlays));
+        let _ = std::fs::write(&path, cfg_text(&overlays, &hk_str));
         *flow = ControlFlow::Exit;
       }
       Event::UserEvent(Ev::Menu(id)) if id == *m_hide.id() => vis_changed = true,
-      Event::UserEvent(Ev::Hotkey(id)) if id == k_hide.id() => vis_changed = true,
+      Event::UserEvent(Ev::Hotkey(id)) if k_hide.is_some_and(|k| k.id() == id) => vis_changed = true,
       Event::UserEvent(Ev::Ipc(msg)) => {
         if msg == "edit" {
           toggle_edit = true;
+        } else if let Some(new_str) = msg.strip_prefix("hotkey\n") {
+          let new_str = new_str.trim().to_string();
+          let res = match (new_str.parse::<HotKey>(), &hk) {
+            (Err(e), _) => Err(format!("hotkey {new_str}: {e}")),
+            (_, None) => Err("hotkeys are not available on this system".into()),
+            (Ok(new), Some(m)) => {
+              if let Some(old) = k_hide {
+                let _ = m.unregister(old);
+              }
+              match m.register(new) {
+                Ok(()) => {
+                  k_hide = Some(new);
+                  hk_str = new_str;
+                  Ok(())
+                }
+                Err(e) => {
+                  if let Some(old) = k_hide {
+                    let _ = m.register(old);
+                  }
+                  Err(format!("hotkey {new_str} is in use by another app: {e}"))
+                }
+              }
+            }
+          };
+          match res {
+            Ok(()) => {
+              m_hide.set_text(hide_label(visible, Some(&hk_str)));
+              if let Err(e) = std::fs::write(&path, cfg_text(&overlays, &hk_str)) {
+                errors.push(format!("saving {}: {e}", path.display()));
+              }
+            }
+            Err(e) => errors.push(e),
+          }
+          ui(&settings, &format!("setHotkey({})", js_str(k_hide.map_or("", |_| hk_str.as_str()))));
         } else if let Some(text) = msg.strip_prefix("set\n") {
           match parse(text) {
             Ok(c) => apply = Some(c),
@@ -357,7 +412,7 @@ fn main() {
             }
             let s = o.window.inner_size().to_logical::<f64>(sf);
             (o.cfg.w, o.cfg.h) = (s.width, s.height);
-            ui(&settings, &format!("load({})", js_str(&cfg_text(&overlays))));
+            ui(&settings, &format!("load({})", js_str(&cfg_text(&overlays, &hk_str))));
           }
         }
       }
@@ -369,12 +424,7 @@ fn main() {
       for o in &overlays {
         o.window.set_visible(visible || edit);
       }
-      m_hide.set_text(match (visible, hotkey_ok) {
-        (true, true) => "Hide overlays\tCtrl+Alt+H",
-        (true, false) => "Hide overlays",
-        (false, true) => "Show overlays\tCtrl+Alt+H",
-        (false, false) => "Show overlays",
-      });
+      m_hide.set_text(hide_label(visible, k_hide.map(|_| hk_str.as_str())));
     }
 
     if let Some(new) = apply {
@@ -411,7 +461,7 @@ fn main() {
         }
       }
       overlays.truncate(n);
-      if let Err(e) = std::fs::write(&path, cfg_text(&overlays)) {
+      if let Err(e) = std::fs::write(&path, cfg_text(&overlays, &hk_str)) {
         errors.push(format!("saving {}: {e}", path.display()));
       }
     }
@@ -429,7 +479,7 @@ fn main() {
         let _ = o.webview.evaluate_script(&style_js(o.cfg.opacity, edit));
       }
       if !edit {
-        let _ = std::fs::write(&path, cfg_text(&overlays));
+        let _ = std::fs::write(&path, cfg_text(&overlays, &hk_str));
       }
       ui(&settings, &format!("setEdit({edit})"));
     }
@@ -449,8 +499,9 @@ fn main() {
             let b = builder(&mut ctx)
               .with_html(SETTINGS_HTML)
               .with_initialization_script(format!(
-                "addEventListener('DOMContentLoaded',()=>{{load({});setEdit({edit})}})",
-                js_str(&cfg_text(&overlays))
+                "addEventListener('DOMContentLoaded',()=>{{load({});setEdit({edit});setHotkey({})}})",
+                js_str(&cfg_text(&overlays, &hk_str)),
+                js_str(k_hide.map_or("", |_| hk_str.as_str()))
               ))
               .with_ipc_handler(move |req| {
                 let _ = p.send_event(Ev::Ipc(req.into_body()));

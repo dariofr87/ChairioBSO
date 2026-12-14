@@ -10,7 +10,7 @@ Download `overlay.exe` from the latest **Release** and run it. No install.
 - A tray icon appears in the taskbar (bottom right, maybe under the `^` arrow).
 - **Left-click** the icon: Settings.
 - **Right-click** the icon: Settings, Hide/Show overlays, Move/resize overlays, Quit.
-- **Ctrl+Alt+H**: hide/show overlays.
+- **Ctrl+Alt+H** (change it in Settings): hide/show overlays.
 
 In Settings, add a source, paste its URL and press Enter. X, Y, width, height, opacity and zoom apply live.
 "Move / resize with mouse" gives every source a frame so you can drag it; click it again to lock.

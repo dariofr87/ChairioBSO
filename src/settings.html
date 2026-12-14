@@ -10,12 +10,14 @@ button{background:#3a3a46;color:#eee;border:1px solid #555;border-radius:4px;pad
 button:hover{background:#4a4a58}.x{padding:3px 0}
 button.on{background:#7a3a8a}
 #err{color:#f77;min-height:16px;margin-top:8px}
-.bar{display:flex;gap:8px;margin-top:10px}
+.bar{display:flex;gap:8px;margin-top:10px;align-items:center}
+#hk{width:150px;cursor:pointer;text-align:center}
 </style></head><body>
 <h1>Browser sources (max 5)</h1>
 <div class="row head"><span>URL</span><span>X</span><span>Y</span><span>Width</span><span>Height</span><span>Opacity</span><span>Zoom</span><span></span></div>
 <div id="rows"></div>
 <div class="bar"><button id="add">+ Add source</button><button id="edit">Move / resize with mouse</button></div>
+<div class="bar">Hide/show hotkey: <input id="hk" readonly title="click, then press the new key combination"></div>
 <div id="err"></div>
 <script>
 let rows = [];
@@ -50,7 +52,7 @@ function render() {
 }
 // Called from Rust. Same row count: update values in place, never touching the field being edited.
 function load(text) {
-  const next = text.split('\n').map(l => l.trim()).filter(l => l && l[0] !== '#').map(l => l.split(/\s+/));
+  const next = text.split('\n').map(l => l.trim()).filter(l => l && l[0] !== '#' && !l.startsWith('hotkey ')).map(l => l.split(/\s+/));
   if (next.length !== rows.length) { rows = next; return render(); }
   rows.forEach((r, n) => r.splice(0, 7, ...next[n]));
   document.querySelectorAll('#rows .row').forEach((d, n) => d.querySelectorAll('input').forEach(el => {
@@ -59,6 +61,19 @@ function load(text) {
 }
 function err(m) { $('err').textContent = m; }
 function setEdit(on) { $('edit').classList.toggle('on', on); $('edit').textContent = on ? 'Done moving (lock)' : 'Move / resize with mouse'; }
+let hkNow = '';
+function setHotkey(k) { hkNow = k; $('hk').value = k || '(none)'; }
+$('hk').onfocus = () => { $('hk').value = 'press keys…'; };
+$('hk').onblur = () => setHotkey(hkNow);
+$('hk').onkeydown = e => {
+  e.preventDefault();
+  if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return; // wait for the main key
+  if (e.key === 'Escape') return $('hk').blur();
+  const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Super'].filter(Boolean);
+  const key = e.code.replace(/^Key|^Digit/, '');
+  if (!mods.length && !/^F\d+$/.test(key)) return err('Use Ctrl, Alt or Shift with the key (or a lone F1-F24).');
+  err(''); ipc.postMessage('hotkey\n' + [...mods, key].join('+')); $('hk').blur();
+};
 $('add').onclick = () => { rows.push(['about:blank', 100, 100, 400, 300, 1, 1]); render(); send(); };
 $('edit').onclick = () => ipc.postMessage('edit');
 </script></body></html>
