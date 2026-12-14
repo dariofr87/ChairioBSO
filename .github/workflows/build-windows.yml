@@ -1,0 +1,25 @@
+name: Build Windows exe
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overlay-windows
+          path: |
+            target/release/overlay.exe
+            overlays.txt
+            README.md
+          if-no-files-found: error
